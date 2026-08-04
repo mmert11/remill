@@ -16,6 +16,18 @@
 
 #include "InstructionLifter.h"
 
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/SimplifyCFGOptions.h>
+
 namespace remill {
 namespace {
 
@@ -41,6 +53,237 @@ llvm::Function *GetInstructionFunction(llvm::Module *module,
   return llvm::dyn_cast_or_null<llvm::Function>(sem);
 }
 
+
+bool HasLinearControlFlow(const llvm::Function &func) {
+  return func.size() == 1U &&
+         llvm::isa<llvm::ReturnInst>(func.front().getTerminator());
+}
+
+// Operand references are real C++ references at every semantics call site.
+// Recovering their exact accessed extent lets SimplifyCFG safely speculate
+// register loads while converting guarded computations to selects.
+void AnnotateOperandPointerExtents(llvm::Function &func) {
+  llvm::DenseMap<llvm::Argument *, uint64_t> extents;
+  const auto &data_layout = func.getDataLayout();
+
+  for (auto &inst : llvm::instructions(func)) {
+    llvm::Value *ptr = nullptr;
+    llvm::Type *value_type = nullptr;
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      ptr = load->getPointerOperand();
+      value_type = load->getType();
+    } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      ptr = store->getPointerOperand();
+      value_type = store->getValueOperand()->getType();
+    } else {
+      continue;
+    }
+
+    int64_t offset = 0;
+    auto *base =
+        llvm::GetPointerBaseWithConstantOffset(ptr, offset, data_layout);
+    auto *arg = llvm::dyn_cast<llvm::Argument>(base);
+    if (!arg || arg->getArgNo() < 2U || offset < 0 || !value_type->isSized()) {
+      continue;
+    }
+
+    const auto size = data_layout.getTypeStoreSize(value_type);
+    if (size.isScalable()) {
+      continue;
+    }
+    const auto extent = static_cast<uint64_t>(offset) + size.getFixedValue();
+    extents[arg] = std::max(extents.lookup(arg), extent);
+  }
+
+  for (const auto &[arg, extent] : extents) {
+    arg->addAttr(llvm::Attribute::getWithDereferenceableBytes(func.getContext(),
+                                                              extent));
+  }
+}
+
+bool TryIfConvertDiamond(llvm::BasicBlock &head) {
+  auto *branch = llvm::dyn_cast<llvm::BranchInst>(head.getTerminator());
+  if (!branch || !branch->isConditional()) {
+    return false;
+  }
+
+  llvm::BasicBlock *arms[2] = {};
+  llvm::BasicBlock *merge = nullptr;
+  auto *succ0 = branch->getSuccessor(0);
+  auto *succ1 = branch->getSuccessor(1);
+  auto unconditional_dest = [](llvm::BasicBlock *block) {
+    auto *term = llvm::dyn_cast<llvm::BranchInst>(block->getTerminator());
+    return term && term->isUnconditional() ? term->getSuccessor(0) : nullptr;
+  };
+
+  auto *dest0 = unconditional_dest(succ0);
+  auto *dest1 = unconditional_dest(succ1);
+  if (dest0 && dest0 == dest1) {
+    arms[0] = succ0;
+    arms[1] = succ1;
+    merge = dest0;
+  } else if (dest0 == succ1) {
+    arms[0] = succ0;
+    merge = succ1;
+  } else if (dest1 == succ0) {
+    arms[1] = succ1;
+    merge = succ0;
+  } else {
+    return false;
+  }
+
+  if (merge == &head || llvm::pred_size(merge) != 2U) {
+    return false;
+  }
+  for (auto *arm : arms) {
+    if (arm && arm->getSinglePredecessor() != &head) {
+      return false;
+    }
+  }
+
+  auto safe_to_speculate = [&](llvm::Instruction &inst) {
+    if (llvm::isSafeToSpeculativelyExecute(&inst, branch, nullptr, nullptr,
+                                           nullptr, true, false)) {
+      return true;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+    if (!load || !load->isSimple()) {
+      return false;
+    }
+
+    int64_t offset = 0;
+    const auto &data_layout = head.getModule()->getDataLayout();
+    auto *base = llvm::GetPointerBaseWithConstantOffset(
+        load->getPointerOperand(), offset, data_layout);
+    auto *arg = llvm::dyn_cast<llvm::Argument>(base);
+    if (!arg || arg->getArgNo() < 2U || offset < 0) {
+      return false;
+    }
+    const auto size = data_layout.getTypeStoreSize(load->getType());
+    return !size.isScalable() &&
+           static_cast<uint64_t>(offset) + size.getFixedValue() <=
+               arg->getDereferenceableBytes();
+  };
+
+  for (auto *arm : arms) {
+    if (!arm) {
+      continue;
+    }
+    for (auto &inst : *arm) {
+      if (!inst.isTerminator() && !safe_to_speculate(inst)) {
+        return false;
+      }
+    }
+  }
+
+  for (auto *arm : arms) {
+    if (!arm) {
+      continue;
+    }
+    auto *term = arm->getTerminator();
+    while (&arm->front() != term) {
+      arm->front().moveBefore(branch->getIterator());
+    }
+  }
+
+  auto *pred0 = arms[0] ? arms[0] : &head;
+  auto *pred1 = arms[1] ? arms[1] : &head;
+  while (auto *phi = llvm::dyn_cast<llvm::PHINode>(&merge->front())) {
+    const auto index0 = phi->getBasicBlockIndex(pred0);
+    const auto index1 = phi->getBasicBlockIndex(pred1);
+    if (index0 < 0 || index1 < 0) {
+      return false;
+    }
+    auto *select = llvm::SelectInst::Create(
+        branch->getCondition(), phi->getIncomingValue(index0),
+        phi->getIncomingValue(index1), phi->getName(), branch->getIterator());
+    phi->replaceAllUsesWith(select);
+    phi->eraseFromParent();
+  }
+
+  llvm::BranchInst::Create(merge, branch->getIterator());
+  branch->eraseFromParent();
+  for (auto *arm : arms) {
+    if (arm) {
+      arm->eraseFromParent();
+    }
+  }
+  return true;
+}
+
+void IfConvertDiamonds(llvm::Function &func) {
+  bool changed = false;
+  do {
+    changed = false;
+    for (auto &block : func) {
+      if (TryIfConvertDiamond(block)) {
+        changed = true;
+        break;
+      }
+    }
+  } while (changed);
+}
+
+bool TryLinearizeControlFlow(llvm::Function &func) {
+  AnnotateOperandPointerExtents(func);
+  if (HasLinearControlFlow(func)) {
+    return true;
+  }
+
+  llvm::FunctionAnalysisManager fam;
+  llvm::PassBuilder pb;
+  pb.registerFunctionAnalyses(fam);
+
+  llvm::SimplifyCFGOptions options;
+  options.bonusInstThreshold(1000000)
+      .forwardSwitchCondToPhi(true)
+      .convertSwitchRangeToICmp(true)
+      .convertSwitchToArithmetic(true)
+      .convertSwitchToLookupTable(true)
+      .needCanonicalLoops(false)
+      .hoistCommonInsts(true)
+      .sinkCommonInsts(true)
+      .speculateBlocks(true)
+      .speculateUnpredictables(true);
+
+  llvm::FunctionPassManager fpm;
+  fpm.addPass(llvm::SimplifyCFGPass(options));
+  fpm.run(func, fam);
+  IfConvertDiamonds(func);
+
+  bool changed = false;
+  do {
+    changed = false;
+    for (auto &block : llvm::make_early_inc_range(func)) {
+      changed |= llvm::FlattenCFG(&block);
+    }
+  } while (changed);
+
+  do {
+    changed = false;
+    for (auto &block : func) {
+      if (&block != &func.front() && llvm::MergeBlockIntoPredecessor(&block)) {
+        changed = true;
+        break;
+      }
+    }
+  } while (changed);
+  return HasLinearControlFlow(func);
+}
+
+bool IsX86Instruction(const Instruction &inst) {
+  switch (inst.arch_name) {
+    case kArchX86:
+    case kArchX86_AVX:
+    case kArchX86_AVX512:
+    case kArchX86_SLEIGH:
+    case kArchAMD64:
+    case kArchAMD64_AVX:
+    case kArchAMD64_AVX512:
+    case kArchAMD64_SLEIGH: return true;
+    default: return false;
+  }
+}
 }  // namespace
 
 InstructionLifter::Impl::Impl(const Arch *arch_,
@@ -113,6 +356,19 @@ LiftStatus InstructionLifter::LiftIntoBlock(Instruction &arch_inst,
     isel_func = impl->unsupported_instruction;
     arch_inst.operands.clear();
     status = kLiftedUnsupportedInstruction;
+  } else if (kLiftedInstruction == status && IsX86Instruction(arch_inst)) {
+    auto [linear_it, inserted] =
+        impl->linear_semantics_cache.try_emplace(isel_func, false);
+    if (inserted) {
+      linear_it->second = TryLinearizeControlFlow(*isel_func);
+    }
+    if (!linear_it->second) {
+      LOG(WARNING) << "Refusing to lift non-linear x86 semantics "
+                   << arch_inst.function << " at " << std::hex << arch_inst.pc;
+      isel_func = impl->unsupported_instruction;
+      arch_inst.operands.clear();
+      status = kLiftedUnsupportedInstruction;
+    }
   }
 
   llvm::IRBuilder<> ir(block);
@@ -192,8 +448,17 @@ LiftStatus InstructionLifter::LiftIntoBlock(Instruction &arch_inst,
   // Pass in current value of the memory pointer.
   args[0] = ir.CreateLoad(impl->memory_ptr_type, mem_ptr_ref);
 
-  // Call the function that implements the instruction semantics.
-  ir.CreateStore(ir.CreateCall(isel_func, args), mem_ptr_ref);
+  // Call the function that implements the instruction semantics. Keeping the
+  // returned memory value live is required because memory intrinsics thread it
+  // through the semantics.
+  auto *caller = ir.CreateCall(isel_func, args);
+  auto *memory_store = ir.CreateStore(caller, mem_ptr_ref);
+  llvm::InlineFunctionInfo ifi;
+  auto result = llvm::InlineFunction(*caller, ifi);
+  CHECK(result.isSuccess()) << "Failed to inline instruction semantics";
+  if (memory_store->getValueOperand() == args[0]) {
+    memory_store->eraseFromParent();
+  }
 
   // End an atomic block.
   if (arch_inst.is_atomic_read_modify_write) {
@@ -601,7 +866,8 @@ llvm::Value *InstructionLifter::LiftRegisterOperand(Instruction &inst,
         if (val_type->isVectorTy()) {
           // Vector types can be directly bitcast to integers of the same size.
           auto int_type = llvm::Type::getIntNTy(module->getContext(), val_size);
-          val = new llvm::BitCastInst(val, int_type, llvm::Twine::createNull(), block);
+          val = new llvm::BitCastInst(val, int_type, llvm::Twine::createNull(),
+                                      block);
 
           val_type = int_type;
         } else if (val_type->isArrayTy()) {
@@ -611,11 +877,14 @@ llvm::Value *InstructionLifter::LiftRegisterOperand(Instruction &inst,
           // Workaround: store array to stack, bitcast the pointer to int*, then load.
           // This gets optimized away by LLVM but satisfies the type system.
           auto int_type = llvm::Type::getIntNTy(module->getContext(), val_size);
-          auto temp_alloca = new llvm::AllocaInst(val_type, 0, llvm::Twine::createNull(), block);
+          auto temp_alloca = new llvm::AllocaInst(
+              val_type, 0, llvm::Twine::createNull(), block);
           new llvm::StoreInst(val, temp_alloca, block);
-          auto int_ptr = new llvm::BitCastInst(temp_alloca, llvm::PointerType::get(int_type, 0),
-                                                llvm::Twine::createNull(), block);
-          val = new llvm::LoadInst(int_type, int_ptr, llvm::Twine::createNull(), block);
+          auto int_ptr = new llvm::BitCastInst(
+              temp_alloca, llvm::PointerType::get(int_type, 0),
+              llvm::Twine::createNull(), block);
+          val = new llvm::LoadInst(int_type, int_ptr, llvm::Twine::createNull(),
+                                   block);
           val_type = int_type;
         }
         CHECK(val_type->isIntegerTy())
@@ -646,17 +915,21 @@ llvm::Value *InstructionLifter::LiftRegisterOperand(Instruction &inst,
         if (val_type->isVectorTy()) {
           // Vector types can be directly bitcast to integers of the same size.
           auto int_type = llvm::Type::getIntNTy(module->getContext(), val_size);
-          val = new llvm::BitCastInst(val, int_type, llvm::Twine::createNull(), block);
+          val = new llvm::BitCastInst(val, int_type, llvm::Twine::createNull(),
+                                      block);
 
           val_type = int_type;
         } else if (val_type->isArrayTy()) {
           // Array types require store-bitcast-load pattern (see comment above).
           auto int_type = llvm::Type::getIntNTy(module->getContext(), val_size);
-          auto temp_alloca = new llvm::AllocaInst(val_type, 0, llvm::Twine::createNull(), block);
+          auto temp_alloca = new llvm::AllocaInst(
+              val_type, 0, llvm::Twine::createNull(), block);
           new llvm::StoreInst(val, temp_alloca, block);
-          auto int_ptr = new llvm::BitCastInst(temp_alloca, llvm::PointerType::get(int_type, 0),
-                                                llvm::Twine::createNull(), block);
-          val = new llvm::LoadInst(int_type, int_ptr, llvm::Twine::createNull(), block);
+          auto int_ptr = new llvm::BitCastInst(
+              temp_alloca, llvm::PointerType::get(int_type, 0),
+              llvm::Twine::createNull(), block);
+          val = new llvm::LoadInst(int_type, int_ptr, llvm::Twine::createNull(),
+                                   block);
           val_type = int_type;
         }
 

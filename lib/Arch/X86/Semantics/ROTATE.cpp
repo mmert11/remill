@@ -18,31 +18,34 @@
 
 namespace {
 
+using RotateFlagT = decltype(BUndefined());
+
+ALWAYS_INLINE static RotateFlagT RotateFlag(bool value) {
+  return static_cast<RotateFlagT>(value);
+}
+
 template <typename D, typename S1, typename S2>
 DEF_SEM(ROL, D dst, S1 src1, S2 src2) {
   auto val = Read(src1);
   auto count = ZExtTo<S1>(Read(src2));
   auto one = Literal<S1>(1);
-  auto long_mask = Literal<S1>(0x3F);
-  auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
-  auto count_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
-  auto masked_count = UAnd(count, count_mask);
-  auto temp_count = URem(masked_count, op_size);
-  if (temp_count) {
-    auto new_val =
-        UOr(UShl(val, temp_count), UShr(val, USub(op_size, temp_count)));
-    WriteZExt(dst, new_val);
-    Write(FLAG_CF, UCmpEq(UAnd(new_val, one), one));
-    if (1 == temp_count) {
-      Write(FLAG_OF, BXor(FLAG_CF, SignFlag(new_val)));
-    // OF undefined for `1 != temp_count`.
-    } else {
-      Write(FLAG_OF, BUndefined());
-    }
-  } else {
-    WriteZExt(dst, val);
-  }
+  auto count_mask =
+      Select(UCmpEq(op_size, 64), Literal<S1>(0x3F), Literal<S1>(0x1F));
+  auto temp_count = URem(UAnd(count, count_mask), op_size);
+  auto is_zero = UCmpEq(temp_count, 0);
+  auto is_one = UCmpEq(temp_count, 1);
+  auto safe_count = Select(is_zero, one, temp_count);
+  auto rotated =
+      UOr(UShl(val, safe_count), UShr(val, USub(op_size, safe_count)));
+  auto carry_out = UCmpEq(UAnd(rotated, one), one);
+  auto rotated_cf = RotateFlag(carry_out);
+  auto rotated_of = RotateFlag(BXor(carry_out, SignFlag(rotated)));
+
+  WriteZExt(dst, Select(is_zero, val, rotated));
+  Write(FLAG_CF, Select(is_zero, Read(FLAG_CF), rotated_cf));
+  Write(FLAG_OF, Select(is_zero, Read(FLAG_OF),
+                        Select(is_one, rotated_of, BUndefined())));
   return memory;
 }
 
@@ -51,26 +54,23 @@ DEF_SEM(ROR, D dst, S1 src1, S2 src2) {
   auto val = Read(src1);
   auto count = ZExtTo<S1>(Read(src2));
   auto one = Literal<S1>(1);
-  auto long_mask = Literal<S1>(0x3F);
-  auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
-  auto count_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
-  auto masked_count = UAnd(count, count_mask);
-  auto temp_count = URem(masked_count, op_size);
-  if (temp_count) {
-    auto new_val =
-        UOr(UShr(val, temp_count), UShl(val, USub(op_size, temp_count)));
-    WriteZExt(dst, new_val);
-    Write(FLAG_CF, SignFlag(new_val));
-    // OF undefined for `1 != temp_count`.
-    if (temp_count == 1)
-      Write(FLAG_OF, BXor(FLAG_CF, SignFlag(UShl(new_val, one))));
-    else
-      Write(FLAG_OF, BUndefined());
+  auto count_mask =
+      Select(UCmpEq(op_size, 64), Literal<S1>(0x3F), Literal<S1>(0x1F));
+  auto temp_count = URem(UAnd(count, count_mask), op_size);
+  auto is_zero = UCmpEq(temp_count, 0);
+  auto is_one = UCmpEq(temp_count, 1);
+  auto safe_count = Select(is_zero, one, temp_count);
+  auto rotated =
+      UOr(UShr(val, safe_count), UShl(val, USub(op_size, safe_count)));
+  auto carry_out = SignFlag(rotated);
+  auto rotated_cf = RotateFlag(carry_out);
+  auto rotated_of = RotateFlag(BXor(carry_out, SignFlag(UShl(rotated, one))));
 
-  } else {
-    WriteZExt(dst, val);
-  }
+  WriteZExt(dst, Select(is_zero, val, rotated));
+  Write(FLAG_CF, Select(is_zero, Read(FLAG_CF), rotated_cf));
+  Write(FLAG_OF, Select(is_zero, Read(FLAG_OF),
+                        Select(is_one, rotated_of, BUndefined())));
   return memory;
 }
 
@@ -131,34 +131,28 @@ DEF_SEM(RCL, D dst, S1 src1, S2 src2) {
   auto count = ZExtTo<S1>(Read(src2));
   auto zero = Literal<S1>(0);
   auto one = Literal<S1>(1);
-  auto long_mask = Literal<S1>(0x3F);
-  auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
-  auto count_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
+  auto count_mask =
+      Select(UCmpEq(op_size, 64), Literal<S1>(0x3F), Literal<S1>(0x1F));
   auto count_mod =
       Select(UCmpLt(op_size, 32), UAdd(op_size, one), UAdd(count_mask, one));
-
-  auto masked_count = UAnd(count, count_mask);
-  auto temp_count = URem(masked_count, count_mod);
+  auto temp_count = URem(UAnd(count, count_mask), count_mod);
+  auto is_zero = UCmpEq(temp_count, zero);
+  auto is_one = UCmpEq(temp_count, one);
+  auto safe_count = Select(is_zero, one, temp_count);
   auto carry = Select(FLAG_CF, one, zero);
+  auto right = UShr(val, USub(op_size, safe_count));
+  auto rotated =
+      UOr(UOr(UShl(val, safe_count), UShl(carry, USub(safe_count, one))),
+          UShr(right, one));
+  auto carry_out = SignFlag(UShl(val, USub(safe_count, one)));
+  auto rotated_cf = RotateFlag(carry_out);
+  auto rotated_of = RotateFlag(BXor(carry_out, SignFlag(rotated)));
 
-  if (temp_count) {
-    auto right = UShr(val, USub(op_size, temp_count));
-    auto new_val =
-        UOr(UOr(UShl(val, temp_count), UShl(carry, USub(temp_count, one))),
-            UShr(right, one));
-    WriteZExt(dst, new_val);
-    Write(FLAG_CF, SignFlag(UShl(val, USub(temp_count, one))));
-    // OF undefined for `1 != temp_count`.
-    if (temp_count == 1) {
-      Write(FLAG_OF, BXor(FLAG_CF, SignFlag(new_val)));
-    } else {
-      Write(FLAG_OF, BUndefined());
-    }
-
-  } else {
-    WriteZExt(dst, val);
-  }
+  WriteZExt(dst, Select(is_zero, val, rotated));
+  Write(FLAG_CF, Select(is_zero, Read(FLAG_CF), rotated_cf));
+  Write(FLAG_OF, Select(is_zero, Read(FLAG_OF),
+                        Select(is_one, rotated_of, BUndefined())));
   return memory;
 }
 
@@ -168,35 +162,30 @@ DEF_SEM(RCR, D dst, S1 src1, S2 src2) {
   auto count = ZExtTo<S1>(Read(src2));
   auto one = Literal<S1>(1);
   auto zero = Literal<S1>(0);
-  auto long_mask = Literal<S1>(0x3F);
-  auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
-  auto count_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
+  auto count_mask =
+      Select(UCmpEq(op_size, 64), Literal<S1>(0x3F), Literal<S1>(0x1F));
   auto count_mod =
       Select(UCmpLt(op_size, 32), UAdd(op_size, one), UAdd(count_mask, one));
-
-  auto masked_count = UAnd(count, count_mask);
-  auto temp_count = URem(masked_count, count_mod);
+  auto temp_count = URem(UAnd(count, count_mask), count_mod);
+  auto is_zero = UCmpEq(temp_count, zero);
+  auto is_one = UCmpEq(temp_count, one);
+  auto safe_count = Select(is_zero, one, temp_count);
   auto carry = Select(FLAG_CF, one, zero);
+  auto left = UShr(val, USub(safe_count, one));
+  auto right = UShl(val, USub(op_size, safe_count));
+  auto rotated =
+      UOr(UOr(UShr(left, one), UShl(carry, USub(op_size, safe_count))),
+          UShl(right, one));
+  auto carry_out = UCmpNeq(UAnd(left, one), zero);
+  auto rotated_cf = RotateFlag(carry_out);
+  auto rotated_of =
+      RotateFlag(BXor(SignFlag(UShl(rotated, one)), SignFlag(rotated)));
 
-  if (temp_count) {
-    auto left = UShr(val, USub(temp_count, one));
-    auto right = UShl(val, USub(op_size, temp_count));
-    auto new_val =
-        UOr(UOr(UShr(left, one), UShl(carry, USub(op_size, temp_count))),
-            UShl(right, one));
-    WriteZExt(dst, new_val);
-    Write(FLAG_CF, UCmpNeq(UAnd(left, one), zero));
-    if (temp_count == 1) {
-      Write(FLAG_OF, BXor(SignFlag(UShl(new_val, one)), SignFlag(new_val)));
-    } else {
-      Write(FLAG_OF, BUndefined());
-    }
-
-  // OF undefined for `1 == temp_count`.
-  } else {
-    WriteZExt(dst, val);
-  }
+  WriteZExt(dst, Select(is_zero, val, rotated));
+  Write(FLAG_CF, Select(is_zero, Read(FLAG_CF), rotated_cf));
+  Write(FLAG_OF, Select(is_zero, Read(FLAG_OF),
+                        Select(is_one, rotated_of, BUndefined())));
   return memory;
 }
 

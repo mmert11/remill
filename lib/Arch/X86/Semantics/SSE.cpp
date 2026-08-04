@@ -921,13 +921,20 @@ namespace {
 
 template <typename D, typename S>
 DEF_SEM(PSRLDQ, D dst, S src1, I8 src2) {
-  auto vec = UReadV8(src1);
-  auto new_vec = UClearV8(UReadV8(dst));
-  auto shift = std::min<size_t>(Read(src2), 16);
-  _Pragma("unroll") for (size_t i = shift, j = 0; i < 16; ++i, ++j) {
-    new_vec = UInsertV8(new_vec, j, UExtractV8(vec, i));
-  }
-  UWriteV8(dst, new_vec);
+  auto src_vec = UReadV128(src1);
+  auto dst_vec = UClearV128(UReadV128(dst));
+
+  auto src = UExtractV128(src_vec, 0);
+  auto shift = Read(src2);
+  auto in_range = shift < 16_u8;
+
+  auto safe_shift = Select<uint8_t>(in_range, UMul(shift, 8_u8), 0_u8);
+
+  auto shifted = UShr(src, UInt128(safe_shift));
+
+  dst_vec.elems[0] = Select<uint128_t>(in_range, shifted, 0_u128);
+
+  UWriteV128(dst, dst_vec);
   return memory;
 }
 
@@ -935,14 +942,16 @@ DEF_SEM(PSRLDQ, D dst, S src1, I8 src2) {
 
 template <typename D, typename S>
 DEF_SEM(VPSRLDQ, D dst, S src1, I8 src2) {
-  auto vec = UReadV8(src1);
-  auto new_vec = UClearV8(UReadV8(dst));
-  auto shift = std::min<size_t>(Read(src2), 16);
-  _Pragma("unroll") for (size_t i = shift, j = 0; i < 16; ++i, ++j) {
-    new_vec = UInsertV8(new_vec, j, UExtractV8(vec, i));
-    new_vec = UInsertV8(new_vec, j + 16, UExtractV8(vec, i + 16));
-  }
-  UWriteV8(dst, new_vec);
+  auto src_vec = UReadV128(src1);
+  auto dst_vec = UClearV128(UReadV128(dst));
+  auto shift = Read(src2);
+  auto in_range = UCmpLt(shift, 16_u8);
+  auto safe_shift = Select(in_range, UMul(shift, 8_u8), 0_u8);
+  auto shift128 = UInt128(safe_shift);
+  auto keep = USub(0_u128, UInt128(in_range));
+  dst_vec.elems[0] = UAnd(UShr(UExtractV128(src_vec, 0), shift128), keep);
+  dst_vec.elems[1] = UAnd(UShr(UExtractV128(src_vec, 1), shift128), keep);
+  UWriteV128(dst, dst_vec);
   return memory;
 }
 
@@ -1394,20 +1403,10 @@ DEF_SEM(MINPS, D dst, S1 src1, S2 src2) {
     auto v1 = FExtractV32(dest_vec, i);
     auto v2 = FExtractV32(src2_vec, i);
 
-    auto min = v1;
-
-    // If either float is a NaN (SNaN or QNaN):
-    if (__builtin_isunordered(v1, v2)) {
-      min = v2;
-
-      // or if both floats are 0.0:
-    } else if ((v1 == 0.0) && (v2 == 0.0)) {
-      min = v2;
-
-      // or if src2 is less than src1:
-    } else if (__builtin_isless(v2, v1)) {
-      min = v2;
-    }
+    auto use_v2 =
+        BOr(__builtin_isunordered(v1, v2),
+            BOr(BAnd(v1 == 0.0, v2 == 0.0), __builtin_isless(v2, v1)));
+    auto min = Select(use_v2, v2, v1);
 
     dest_vec = FInsertV32(dest_vec, i, min);
   }
@@ -1425,20 +1424,10 @@ DEF_SEM(MAXPS, D dst, S1 src1, S2 src2) {
     auto v1 = FExtractV32(dest_vec, i);
     auto v2 = FExtractV32(src2_vec, i);
 
-    auto max = v1;
-
-    // If either float is a NaN (SNaN or QNaN):
-    if (__builtin_isunordered(v1, v2)) {
-      max = v2;
-
-      // or if both floats are 0.0:
-    } else if ((v1 == 0.0) && (v2 == 0.0)) {
-      max = v2;
-
-      // or if src2 is greater than src1:
-    } else if (__builtin_isgreater(v2, v1)) {
-      max = v2;
-    }
+    auto use_v2 =
+        BOr(__builtin_isunordered(v1, v2),
+            BOr(BAnd(v1 == 0.0, v2 == 0.0), __builtin_isgreater(v2, v1)));
+    auto max = Select(use_v2, v2, v1);
 
     dest_vec = FInsertV32(dest_vec, i, max);
   }

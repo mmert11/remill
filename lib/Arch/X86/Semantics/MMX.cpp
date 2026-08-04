@@ -1276,6 +1276,24 @@ DEF_ISEL(PALIGNR_XMMdq_MEMdq_IMMb) = PALIGNR_128<MV128>;
 
 namespace {
 
+template <typename T, typename C>
+ALWAYS_INLINE static T PackedShiftRight(T value, C count, C max_count) {
+  auto in_range = UCmpLte(count, max_count);
+  auto safe_count = UAnd(count, max_count);
+  auto shifted = UShr(value, static_cast<T>(safe_count));
+  auto keep = USub(static_cast<T>(0), static_cast<T>(in_range));
+  return UAnd(shifted, keep);
+}
+
+template <typename T, typename C>
+ALWAYS_INLINE static T PackedShiftLeft(T value, C count, C max_count) {
+  auto in_range = UCmpLte(count, max_count);
+  auto safe_count = UAnd(count, max_count);
+  auto shifted = SShl(value, static_cast<T>(safe_count));
+  auto keep = SSub(static_cast<T>(0), static_cast<T>(in_range));
+  return SAnd(shifted, keep);
+}
+
 template <typename D, typename S1, typename S2>
 DEF_SEM(PSRLW, D dst, S1 src1, S2 src2) {
   auto src1_vec = UReadV16(src1);
@@ -1285,9 +1303,7 @@ DEF_SEM(PSRLW, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = UExtractV16(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(15)),
-                       static_cast<decltype(v1)>(0),
-                       UShr(v1, static_cast<decltype(v1)>(count)));
+    auto temp = PackedShiftRight(v1, count, static_cast<decltype(count)>(15));
     dst_vec = UInsertV16(dst_vec, i, temp);
   }
   UWriteV16(dst, dst_vec);
@@ -1304,9 +1320,7 @@ DEF_SEM(PSRLW_V, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = UExtractV16(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(15)),
-                       static_cast<decltype(v1)>(0),
-                       UShr(v1, static_cast<decltype(v1)>(count)));
+    auto temp = PackedShiftRight(v1, count, static_cast<decltype(count)>(15));
     dst_vec = UInsertV16(dst_vec, i, temp);
   }
   UWriteV16(dst, dst_vec);
@@ -1322,9 +1336,7 @@ DEF_SEM(PSRLD, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = UExtractV32(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(31)),
-                       static_cast<decltype(v1)>(0),
-                       UShr(v1, static_cast<decltype(v1)>(count)));
+    auto temp = PackedShiftRight(v1, count, static_cast<decltype(count)>(31));
     dst_vec = UInsertV32(dst_vec, i, temp);
   }
   UWriteV32(dst, dst_vec);
@@ -1341,9 +1353,7 @@ DEF_SEM(PSRLD_V, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = UExtractV32(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(31)),
-                       static_cast<decltype(v1)>(0),
-                       UShr(v1, static_cast<decltype(v1)>(count)));
+    auto temp = PackedShiftRight(v1, count, static_cast<decltype(count)>(31));
     dst_vec = UInsertV32(dst_vec, i, temp);
   }
   UWriteV32(dst, dst_vec);
@@ -1359,9 +1369,7 @@ DEF_SEM(PSRLQ, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = UExtractV64(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(63)),
-                       static_cast<decltype(v1)>(0),
-                       UShr(v1, static_cast<decltype(v1)>(count)));
+    auto temp = PackedShiftRight(v1, count, static_cast<decltype(count)>(63));
     dst_vec = UInsertV64(dst_vec, i, temp);
   }
   UWriteV64(dst, dst_vec);
@@ -1378,9 +1386,7 @@ DEF_SEM(PSRLQ_V, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = UExtractV64(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(63)),
-                       static_cast<decltype(v1)>(0),
-                       UShr(v1, static_cast<decltype(v1)>(count)));
+    auto temp = PackedShiftRight(v1, count, static_cast<decltype(count)>(63));
     dst_vec = UInsertV64(dst_vec, i, temp);
   }
   UWriteV64(dst, dst_vec);
@@ -1530,8 +1536,7 @@ DEF_SEM(PSLLW, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = SExtractV16(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(15)), 0_s16,
-                       SShl(v1, static_cast<int16_t>(count)));
+    auto temp = PackedShiftLeft(v1, count, static_cast<decltype(count)>(15));
     dst_vec = SInsertV16(dst_vec, i, temp);
   }
   SWriteV16(dst, dst_vec);
@@ -1548,8 +1553,7 @@ DEF_SEM(PSLLW_V, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = SExtractV16(src1_vec, i);
-    auto temp = Select(UCmpGt(count, 15_u64), 0_s16,
-                       SShl(v1, static_cast<int16_t>(count)));
+    auto temp = PackedShiftLeft(v1, count, static_cast<decltype(count)>(15));
     dst_vec = SInsertV16(dst_vec, i, temp);
   }
   SWriteV16(dst, dst_vec);
@@ -1565,8 +1569,7 @@ DEF_SEM(PSLLD, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = SExtractV32(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(31)), 0_s32,
-                       SShl(v1, static_cast<int32_t>(count)));
+    auto temp = PackedShiftLeft(v1, count, static_cast<decltype(count)>(31));
     dst_vec = SInsertV32(dst_vec, i, temp);
   }
   SWriteV32(dst, dst_vec);
@@ -1583,8 +1586,7 @@ DEF_SEM(PSLLD_V, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = SExtractV32(src1_vec, i);
-    auto temp = Select(UCmpGt(count, 31_u64), 0_s32,
-                       SShl(v1, static_cast<int32_t>(count)));
+    auto temp = PackedShiftLeft(v1, count, static_cast<decltype(count)>(31));
     dst_vec = SInsertV32(dst_vec, i, temp);
   }
   SWriteV32(dst, dst_vec);
@@ -1600,8 +1602,7 @@ DEF_SEM(PSLLQ, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = SExtractV64(src1_vec, i);
-    auto temp = Select(UCmpGt(count, static_cast<decltype(count)>(63)), 0_s64,
-                       SShl(v1, static_cast<int64_t>(count)));
+    auto temp = PackedShiftLeft(v1, count, static_cast<decltype(count)>(63));
     dst_vec = SInsertV64(dst_vec, i, temp);
   }
   SWriteV64(dst, dst_vec);
@@ -1618,8 +1619,7 @@ DEF_SEM(PSLLQ_V, D dst, S1 src1, S2 src2) {
   auto vec_count = NumVectorElems(src1_vec);
   _Pragma("unroll") for (size_t i = 0; i < vec_count; i++) {
     auto v1 = SExtractV64(src1_vec, i);
-    auto temp = Select(UCmpGt(count, 63_u64), 0_s64,
-                       SShl(v1, static_cast<int64_t>(count)));
+    auto temp = PackedShiftLeft(v1, count, static_cast<decltype(count)>(63));
     dst_vec = SInsertV64(dst_vec, i, temp);
   }
   SWriteV64(dst, dst_vec);

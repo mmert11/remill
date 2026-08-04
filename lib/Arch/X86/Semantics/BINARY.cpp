@@ -440,28 +440,30 @@ namespace {
 #define MAKE_DIVxax(name, src1, src2, dst1, dst2) \
   template <typename S3> \
   DEF_SEM(DIV##name, S3 src3, PC next_pc) { \
+    auto old_dst1 = Read(dst1); \
+    auto old_dst2 = Read(dst2); \
     auto lhs_low = ZExt(Read(src1)); \
     auto lhs_high = ZExt(Read(src2)); \
     auto rhs = ZExt(Read(src3)); \
     auto shift = ZExt(BitSizeOf(src3)); \
     auto lhs = UOr(UShl(lhs_high, shift), lhs_low); \
+    auto rhs_is_zero = IsZero(rhs); \
+    auto safe_rhs = Select(rhs_is_zero, decltype(rhs)(1), rhs); \
+    auto quot = UDiv(lhs, safe_rhs); \
+    auto rem = URem(lhs, safe_rhs); \
+    auto quot_trunc = Trunc(quot); \
+    auto rem_trunc = Trunc(rem); \
+    auto fault = BOr(rhs_is_zero, quot != ZExt(quot_trunc)); \
     WriteZExt(REG_PC, Read(next_pc)); \
-    if (IsZero(rhs)) { \
-      StopFailure(); \
-    } else { \
-      auto quot = UDiv(lhs, rhs); \
-      auto rem = URem(lhs, rhs); \
-      auto quot_trunc = Trunc(quot); \
-      auto rem_trunc = Trunc(rem); \
-      if (quot != ZExt(quot_trunc)) { \
-        StopFailure(); \
-      } else { \
-        WriteZExt(dst1, quot_trunc); \
-        WriteZExt(dst2, rem_trunc); \
-        ClearArithFlags(); \
-        return memory; \
-      } \
-    } \
+    Write(dst1, Select(fault, old_dst1, ZExtTo<decltype(dst1)>(quot_trunc))); \
+    Write(dst2, Select(fault, old_dst2, ZExtTo<decltype(dst2)>(rem_trunc))); \
+    Write(FLAG_CF, Select(fault, Read(FLAG_CF), BUndefined())); \
+    Write(FLAG_PF, Select(fault, Read(FLAG_PF), BUndefined())); \
+    Write(FLAG_AF, Select(fault, Read(FLAG_AF), BUndefined())); \
+    Write(FLAG_ZF, Select(fault, Read(FLAG_ZF), BUndefined())); \
+    Write(FLAG_SF, Select(fault, Read(FLAG_SF), BUndefined())); \
+    Write(FLAG_OF, Select(fault, Read(FLAG_OF), BUndefined())); \
+    return memory; \
   }
 
 MAKE_DIVxax(ax, REG_AL, REG_AH, REG_AL, REG_AH)
@@ -476,28 +478,51 @@ MAKE_DIVxax(ax, REG_AL, REG_AH, REG_AL, REG_AH)
 #define MAKE_IDIVxax(name, src1, src2, dst1, dst2) \
   template <typename S3> \
   DEF_SEM(IDIV##name, S3 src3, PC next_pc) { \
+    auto old_dst1 = Read(dst1); \
+    auto old_dst2 = Read(dst2); \
     auto lhs_low = ZExt(Read(src1)); \
     auto lhs_high = ZExt(Read(src2)); \
     auto rhs = SExt(Read(src3)); \
     auto shift = ZExt(BitSizeOf(src3)); \
     auto lhs = Signed(UOr(UShl(lhs_high, shift), lhs_low)); \
+    auto lhs_negative = SCmpLt(lhs, decltype(lhs)(0)); \
+    auto rhs_negative = SCmpLt(rhs, decltype(rhs)(0)); \
+    auto lhs_unsigned = Unsigned(lhs); \
+    auto rhs_unsigned = Unsigned(rhs); \
+    auto lhs_magnitude = \
+        Select(lhs_negative, USub(decltype(lhs_unsigned)(0), lhs_unsigned), \
+               lhs_unsigned); \
+    auto rhs_magnitude = \
+        Select(rhs_negative, USub(decltype(rhs_unsigned)(0), rhs_unsigned), \
+               rhs_unsigned); \
+    auto rhs_is_zero = IsZero(rhs_magnitude); \
+    auto safe_rhs_magnitude = \
+        Select(rhs_is_zero, decltype(rhs_magnitude)(1), rhs_magnitude); \
+    auto quot_magnitude = UDiv(lhs_magnitude, safe_rhs_magnitude); \
+    auto rem_magnitude = URem(lhs_magnitude, safe_rhs_magnitude); \
+    auto quot_bits = Select(BXor(lhs_negative, rhs_negative), \
+                            USub(decltype(quot_magnitude)(0), quot_magnitude), \
+                            quot_magnitude); \
+    auto rem_bits = \
+        Select(lhs_negative, USub(decltype(rem_magnitude)(0), rem_magnitude), \
+               rem_magnitude); \
+    auto quot = Signed(quot_bits); \
+    auto rem = Signed(rem_bits); \
+    auto quot_trunc = Trunc(quot); \
+    auto rem_trunc = Trunc(rem); \
+    auto fault = BOr(rhs_is_zero, quot != SExt(quot_trunc)); \
     WriteZExt(REG_PC, Read(next_pc)); \
-    if (IsZero(rhs)) { \
-      StopFailure(); \
-    } else { \
-      auto quot = SDiv(lhs, rhs); \
-      auto rem = SRem(lhs, rhs); \
-      auto quot_trunc = Trunc(quot); \
-      auto rem_trunc = Trunc(rem); \
-      if (quot != SExt(quot_trunc)) { \
-        StopFailure(); \
-      } else { \
-        WriteZExt(dst1, Unsigned(quot_trunc)); \
-        WriteZExt(dst2, Unsigned(rem_trunc)); \
-        ClearArithFlags(); \
-        return memory; \
-      } \
-    } \
+    Write(dst1, Select(fault, old_dst1, \
+                       ZExtTo<decltype(dst1)>(Unsigned(quot_trunc)))); \
+    Write(dst2, Select(fault, old_dst2, \
+                       ZExtTo<decltype(dst2)>(Unsigned(rem_trunc)))); \
+    Write(FLAG_CF, Select(fault, Read(FLAG_CF), BUndefined())); \
+    Write(FLAG_PF, Select(fault, Read(FLAG_PF), BUndefined())); \
+    Write(FLAG_AF, Select(fault, Read(FLAG_AF), BUndefined())); \
+    Write(FLAG_ZF, Select(fault, Read(FLAG_ZF), BUndefined())); \
+    Write(FLAG_SF, Select(fault, Read(FLAG_SF), BUndefined())); \
+    Write(FLAG_OF, Select(fault, Read(FLAG_OF), BUndefined())); \
+    return memory; \
   }
 
                 MAKE_IDIVxax(ax, REG_AL, REG_AH, REG_AL, REG_AH)
@@ -649,7 +674,7 @@ template <typename TagT, typename T>
 ALWAYS_INLINE static bool CarryFlag(T a, T b, T ab, T c, T abc) {
   static_assert(std::is_unsigned<T>::value,
                 "Invalid specialization of `CarryFlag` for addition.");
-  return Carry<TagT>::Flag(a, b, ab) || Carry<TagT>::Flag(ab, c, abc);
+  return BOr(Carry<TagT>::Flag(a, b, ab), Carry<TagT>::Flag(ab, c, abc));
 }
 
 template <typename D, typename S1, typename S2>

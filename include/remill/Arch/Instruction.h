@@ -184,6 +184,9 @@ class Instruction {
 
   void Reset(void);
 
+  // (vexa) needed for gathering more information about decoded instruction.
+  std::string disassembly;
+
   // Name of semantics function that implements this instruction.
   std::string function;
 

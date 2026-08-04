@@ -1061,6 +1061,21 @@ bool X86Arch::ArchDecodeInstruction(uint64_t address,
     return false;
   }
 
+  char buffer[256];
+  xed_bool_t success = xed_format_context(
+      XED_SYNTAX_INTEL,
+      xedd,
+      buffer,
+      sizeof(buffer),
+      0,
+      nullptr,
+      nullptr
+  );
+
+  if (success) {
+    inst.disassembly = std::string(buffer);
+  }
+
   auto len = xed_decoded_inst_get_length(xedd);
   auto extra_len = 0u;  // From fusing.
   const auto iform = xed_decoded_inst_get_iform_enum(xedd);
@@ -1240,7 +1255,6 @@ bool X86Arch::ArchDecodeInstruction(uint64_t address,
     LOG(WARNING) << "Ignoring XACQUIRE/XRELEASE prefix at " << std::hex
                  << inst.pc << std::dec;
   }
-
   return true;
 }
 }  // namespace

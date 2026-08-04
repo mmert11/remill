@@ -80,6 +80,9 @@ class InstructionLifter::Impl {
   llvm::Module *const module;
   llvm::Function *const invalid_instruction;
   llvm::Function *const unsupported_instruction;
+
+  // Whether an x86 semantics function can be safely inlined as one block.
+  std::unordered_map<llvm::Function *, bool> linear_semantics_cache;
 };
 
 }  // namespace remill

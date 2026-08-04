@@ -327,13 +327,10 @@ DEF_SEM(LZCNT, D dst, S src) {
 
 template <typename T>
 ALWAYS_INLINE static T LowBitMask(T count, T bit_size) {
-  if (UCmpEq(count, 0)) {
-    return Literal<T>(0);
-  }
-  if (!UCmpLt(count, bit_size)) {
-    return Maximize(Literal<T>(0));
-  }
-  return USub(UShl(Literal<T>(1), count), Literal<T>(1));
+  auto in_range = UCmpLt(count, bit_size);
+  auto safe_count = Select(in_range, count, Literal<T>(0));
+  auto partial = USub(UShl(Literal<T>(1), safe_count), Literal<T>(1));
+  return Select(in_range, partial, Maximize(Literal<T>(0)));
 }
 
 template <typename T>
@@ -358,8 +355,7 @@ ALWAYS_INLINE static uint32_t CRC32Byte(uint32_t crc, uint8_t byte) {
 template <typename T>
 ALWAYS_INLINE static uint32_t CRC32Value(uint32_t crc, T val) {
   for (unsigned i = 0; i < sizeof(T); ++i) {
-    crc = CRC32Byte(crc,
-                    TruncTo<uint8_t>(UShr(val, Literal<T>(i * 8U))));
+    crc = CRC32Byte(crc, TruncTo<uint8_t>(UShr(val, Literal<T>(i * 8U))));
   }
   return crc;
 }
@@ -370,16 +366,14 @@ DEF_SEM(BEXTR, D dst, S1 src1, S2 src2) {
   auto control = Read(src2);
   auto bit_size = BitSizeOf(src1);
   auto start = ZExtTo<S1>(TruncTo<uint8_t>(control));
-  auto length =
-      ZExtTo<S1>(TruncTo<uint8_t>(UShr(control, Literal<decltype(control)>(8))));
-  auto res = Literal<S1>(0);
-
-  if (UCmpLt(start, bit_size) && UCmpNeq(length, 0)) {
-    auto avail = USub(bit_size, start);
-    auto use_len = Select(UCmpLt(avail, length), avail, length);
-    auto mask = LowBitMask(use_len, bit_size);
-    res = UAnd(UShr(val, start), mask);
-  }
+  auto length = ZExtTo<S1>(
+      TruncTo<uint8_t>(UShr(control, Literal<decltype(control)>(8))));
+  auto valid = BAnd(UCmpLt(start, bit_size), UCmpNeq(length, 0));
+  auto safe_start = Select(valid, start, Literal<S1>(0));
+  auto avail = USub(bit_size, safe_start);
+  auto use_len = Select(UCmpLt(avail, length), avail, length);
+  auto mask = LowBitMask(use_len, bit_size);
+  auto res = Select(valid, UAnd(UShr(val, safe_start), mask), Literal<S1>(0));
 
   WriteZExt(dst, res);
   Write(FLAG_CF, false);
@@ -429,18 +423,17 @@ DEF_SEM(PDEP, D dst, S1 src1, S2 src2) {
   auto src = Read(src1);
   auto mask = Read(src2);
   auto res = Literal<S1>(0);
-  unsigned src_index = 0;
+  auto src_index = Literal<S1>(0);
 
-  for (unsigned i = 0; i < (sizeof(decltype(src)) * 8U); ++i) {
-    auto mask_bit = UShl(Literal<S1>(1), Literal<decltype(src)>(i));
-    if (UCmpNeq(UAnd(mask, mask_bit), 0)) {
-      auto src_bit =
-          UAnd(UShr(src, Literal<decltype(src)>(src_index)), Literal<S1>(1));
-      if (UCmpNeq(src_bit, 0)) {
-        res = UOr(res, mask_bit);
-      }
-      ++src_index;
-    }
+  _Pragma("unroll") for (unsigned i = 0; i < (sizeof(decltype(src)) * 8U);
+                         ++i) {
+    auto mask_bit = UShl(Literal<S1>(1), Literal<S1>(i));
+    auto mask_set = UCmpNeq(UAnd(mask, mask_bit), 0);
+    auto src_bit = UAnd(UShr(src, src_index), Literal<S1>(1));
+    auto deposit = BAnd(mask_set, UCmpNeq(src_bit, 0));
+    res = Select(deposit, UOr(res, mask_bit), res);
+    src_index =
+        UAdd(src_index, Select(mask_set, Literal<S1>(1), Literal<S1>(0)));
   }
 
   WriteZExt(dst, res);
@@ -452,17 +445,18 @@ DEF_SEM(PEXT, D dst, S1 src1, S2 src2) {
   auto src = Read(src1);
   auto mask = Read(src2);
   auto res = Literal<S1>(0);
-  unsigned dst_index = 0;
+  auto dst_index = Literal<S1>(0);
 
-  for (unsigned i = 0; i < (sizeof(decltype(src)) * 8U); ++i) {
-    auto mask_bit = UShl(Literal<S1>(1), Literal<decltype(src)>(i));
-    if (UCmpNeq(UAnd(mask, mask_bit), 0)) {
-      auto src_bit = UAnd(UShr(src, Literal<decltype(src)>(i)), Literal<S1>(1));
-      if (UCmpNeq(src_bit, 0)) {
-        res = UOr(res, UShl(Literal<S1>(1), Literal<decltype(src)>(dst_index)));
-      }
-      ++dst_index;
-    }
+  _Pragma("unroll") for (unsigned i = 0; i < (sizeof(decltype(src)) * 8U);
+                         ++i) {
+    auto mask_bit = UShl(Literal<S1>(1), Literal<S1>(i));
+    auto mask_set = UCmpNeq(UAnd(mask, mask_bit), 0);
+    auto src_bit = UAnd(UShr(src, Literal<S1>(i)), Literal<S1>(1));
+    auto extracted_bit = UShl(Literal<S1>(1), dst_index);
+    auto extract = BAnd(mask_set, UCmpNeq(src_bit, 0));
+    res = Select(extract, UOr(res, extracted_bit), res);
+    dst_index =
+        UAdd(dst_index, Select(mask_set, Literal<S1>(1), Literal<S1>(0)));
   }
 
   WriteZExt(dst, res);

@@ -18,46 +18,60 @@
 
 namespace {
 
+using FlagT = decltype(BUndefined());
+
+ALWAYS_INLINE static FlagT AsFlag(bool b) {
+  return static_cast<FlagT>(b);
+}
+
 template <typename D, typename S1, typename S2>
 DEF_SEM(SHR, D dst, S1 src1, S2 src2) {
   auto val = Read(src1);
   auto shift = Read(src2);
+
   auto long_mask = Literal<S1>(0x3F);
   auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
+
   auto shift_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
   auto masked_shift = UAnd(shift, shift_mask);
-  if (UCmpEq(masked_shift, 0)) {
-    WriteZExt(dst, val);
-    return memory;  // No flags affected.
-  }
-  auto new_val = val;
-  auto new_of = false;
-  auto new_cf = false;
 
-  if (UCmpEq(masked_shift, 1)) {
-    new_of = SignFlag(val);
-    new_cf = UCmpEq(UAnd(val, 1), 1);
-    new_val = UShr(val, 1);
+  auto is_zero = UCmpEq(masked_shift, 0);
+  auto is_one = UCmpEq(masked_shift, 1);
+  auto is_lt = UCmpLt(masked_shift, op_size);
 
-  } else if (UCmpLt(masked_shift, op_size)) {
-    auto res = UShr(val, USub(masked_shift, 1));
-    new_of = BUndefined();
-    new_cf = UCmpEq(UAnd(res, 1), 1);
-    new_val = UShr(res, 1);
+  auto shift_m1 = Select(is_zero, Literal<S1>(0), USub(masked_shift, 1));
+  auto res = UShr(val, shift_m1);
 
-  } else {
-    new_of = BUndefined();
-    new_cf = BUndefined();
-    new_val = 0;
-  }
+  auto val_one = UShr(val, 1);
+  auto val_lt = UShr(res, 1);
+
+  auto new_val =
+      Select(is_zero, val,
+             Select(is_lt, Select(is_one, val_one, val_lt), Literal<S1>(0)));
+
+  auto new_cf = Select(is_zero, Read(FLAG_CF),
+                       Select(is_lt,
+                              Select(is_one, AsFlag(UCmpEq(UAnd(val, 1), 1)),
+                                     AsFlag(UCmpEq(UAnd(res, 1), 1))),
+                              BUndefined()));
+
+  auto new_of = Select(is_zero, Read(FLAG_OF),
+                       Select(is_one, AsFlag(SignFlag(val)), BUndefined()));
+
   WriteZExt(dst, new_val);
+
+  Write(FLAG_PF, Select(is_zero, Read(FLAG_PF), AsFlag(ParityFlag(new_val))));
+
+  Write(FLAG_AF, Select(is_zero, Read(FLAG_AF), BUndefined()));
+
+  Write(FLAG_ZF, Select(is_zero, Read(FLAG_ZF), AsFlag(ZeroFlag(new_val))));
+
+  Write(FLAG_SF, Select(is_zero, Read(FLAG_SF), AsFlag(false)));
+
   Write(FLAG_CF, new_cf);
-  Write(FLAG_PF, ParityFlag(new_val));
-  Write(FLAG_AF, BUndefined());
-  Write(FLAG_ZF, ZeroFlag(new_val));
-  Write(FLAG_SF, false);
   Write(FLAG_OF, new_of);
+
   return memory;
 }
 
@@ -66,47 +80,34 @@ DEF_SEM(SAR, D dst, S1 src1, S2 src2) {
   auto uval = Read(src1);
   auto shift = Read(src2);
   auto val = Signed(uval);
-  auto one = SLiteral<S1>(1);
-  auto long_mask = Literal<S1>(0x3F);
-  auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
-  auto shift_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
+  auto shift_mask =
+      Select(UCmpEq(op_size, 64), Literal<S1>(0x3F), Literal<S1>(0x1F));
   auto masked_shift = UAnd(shift, shift_mask);
-  if (UCmpEq(masked_shift, 0)) {
-    WriteZExt(dst, uval);
-    return memory;  // No flags affected.
-  }
-  auto new_val = uval;
-  auto new_of = false;
-  auto new_cf = false;
 
-  if (UCmpEq(masked_shift, 1)) {
-    new_of = false;
-    new_cf = UCmpEq(UAnd(uval, 1), 1);
-    new_val = Unsigned(SShr(val, one));
+  auto is_zero = UCmpEq(masked_shift, 0);
+  auto is_one = UCmpEq(masked_shift, 1);
+  auto is_lt = UCmpLt(masked_shift, op_size);
+  auto one = SLiteral<S1>(1);
+  auto shift_m1 =
+      Select(is_zero, Literal<S1>(0), USub(masked_shift, Literal<S1>(1)));
+  auto res = SShr(val, Signed(shift_m1));
+  auto shifted = Unsigned(SShr(res, one));
+  auto saturated = Select(SignFlag(val), Maximize(uval), Literal<S1>(0));
+  auto new_val = Select(is_zero, uval, Select(is_lt, shifted, saturated));
 
-  } else if (UCmpLt(masked_shift, op_size)) {
-    auto res = SShr(val, Signed(USub(masked_shift, 1)));
-    new_of = BUndefined();
-    new_cf = SCmpEq(SAnd(res, one), one);
-    new_val = Unsigned(SShr(res, one));
-
-  } else {
-    new_of = BUndefined();
-    new_cf = BUndefined();
-    if (SignFlag(val)) {
-      new_val = Maximize(uval);
-    } else {
-      new_val = 0;
-    }
-  }
+  auto shifted_cf = AsFlag(SCmpEq(SAnd(res, one), one));
+  auto new_cf =
+      Select(is_zero, Read(FLAG_CF), Select(is_lt, shifted_cf, BUndefined()));
+  auto new_of = Select(is_zero, Read(FLAG_OF),
+                       Select(is_one, AsFlag(false), BUndefined()));
 
   WriteZExt(dst, new_val);
   Write(FLAG_CF, new_cf);
-  Write(FLAG_PF, ParityFlag(new_val));
-  Write(FLAG_AF, BUndefined());
-  Write(FLAG_ZF, ZeroFlag(new_val));
-  Write(FLAG_SF, SignFlag(new_val));
+  Write(FLAG_PF, Select(is_zero, Read(FLAG_PF), AsFlag(ParityFlag(new_val))));
+  Write(FLAG_AF, Select(is_zero, Read(FLAG_AF), BUndefined()));
+  Write(FLAG_ZF, Select(is_zero, Read(FLAG_ZF), AsFlag(ZeroFlag(new_val))));
+  Write(FLAG_SF, Select(is_zero, Read(FLAG_SF), AsFlag(SignFlag(new_val))));
   Write(FLAG_OF, new_of);
   return memory;
 }
@@ -122,44 +123,39 @@ DEF_SEM(SHL, D dst, S1 src1, S2 src2) {
   auto shift_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
   auto masked_shift = UAnd(shift, shift_mask);
 
-  if (UCmpEq(masked_shift, 0)) {
-    WriteZExt(dst, val);
-    return memory;  // No flags affected.
-  }
+  auto is_zero = UCmpEq(masked_shift, 0);
+  auto is_one = UCmpEq(masked_shift, 1);
+  auto is_lt = UCmpLt(masked_shift, op_size);
 
-  auto new_val = val;
-  auto new_of = false;
-  auto new_cf = false;
+  auto shift_m1 = Select(is_zero, Literal<S1>(0), USub(masked_shift, 1));
 
-  if (UCmpEq(masked_shift, 1)) {
-    auto res = UShl(val, 1);
-    auto msb = SignFlag(val);
-    auto new_msb = SignFlag(res);
+  auto res1 = UShl(val, 1);
+  auto resn = UShl(val, shift_m1);
 
-    new_of = BXor(msb, new_msb);
-    new_cf = msb;
-    new_val = res;
+  auto new_val = Select(
+      is_zero, val,
+      Select(is_lt, Select(is_one, res1, UShl(resn, 1)), Literal<S1>(0)));
 
-  } else if (UCmpLt(masked_shift, op_size)) {
-    auto res = UShl(val, USub(masked_shift, 1));
-    auto msb = SignFlag(res);
-    new_of = BUndefined();  // Undefined, hard to understand possible values.
-    new_cf = msb;
-    new_val = UShl(res, 1);
+  auto new_cf = Select(
+      is_zero, Read(FLAG_CF),
+      Select(is_lt,
+             Select(is_one, AsFlag(SignFlag(val)), AsFlag(SignFlag(resn))),
+             BUndefined()));
 
-  } else {
-    new_of = BUndefined();
-    new_cf = BUndefined();
-    new_val = 0;
-  }
+  auto new_of =
+      Select(is_zero, Read(FLAG_OF),
+             Select(is_one, AsFlag(BXor(SignFlag(val), SignFlag(res1))),
+                    BUndefined()));
 
   WriteZExt(dst, new_val);
+
   Write(FLAG_CF, new_cf);
-  Write(FLAG_PF, ParityFlag(new_val));
-  Write(FLAG_AF, BUndefined());  // Undefined, experimentally 0.
-  Write(FLAG_ZF, ZeroFlag(new_val));
-  Write(FLAG_SF, SignFlag(new_val));
+  Write(FLAG_PF, Select(is_zero, Read(FLAG_PF), AsFlag(ParityFlag(new_val))));
+  Write(FLAG_AF, Select(is_zero, Read(FLAG_AF), BUndefined()));
+  Write(FLAG_ZF, Select(is_zero, Read(FLAG_ZF), AsFlag(ZeroFlag(new_val))));
+  Write(FLAG_SF, Select(is_zero, Read(FLAG_SF), AsFlag(SignFlag(new_val))));
   Write(FLAG_OF, new_of);
+
   return memory;
 }
 
@@ -239,55 +235,44 @@ IF_64BIT(DEF_ISEL(SHLX_VGPR64q_VGPR64q_VGPR64q) = SHLX<R64W, R64, R64>;)
 
 namespace {
 
-template <typename T>
-ALWAYS_INLINE static uint8_t SHRDCarryFlag(T val, T count) {
-  return UCmpEq(UAnd(UShr(val, USub(count, 1)), 1), 1);
-}
-
 template <typename D, typename S1, typename S2, typename S3>
 DEF_SEM(SHRD, D dst, S1 src1, S2 src2, S3 src3) {
   auto val1 = Read(src1);
   auto val2 = Read(src2);
   auto shift = Read(src3);
-
-  auto long_mask = Literal<S1>(0x3F);
-  auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
-  auto shift_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
+  auto shift_mask =
+      Select(UCmpEq(op_size, 64), Literal<S1>(0x3F), Literal<S1>(0x1F));
   auto masked_shift = UAnd(shift, shift_mask);
+  auto is_zero = UCmpEq(masked_shift, 0);
+  auto is_one = UCmpEq(masked_shift, Literal<S1>(1));
+  auto out_of_range = UCmpLt(op_size, masked_shift);
+  auto valid = BAnd(BNot(is_zero), BNot(out_of_range));
+  auto safe_shift = Select(is_zero, Literal<S1>(1), masked_shift);
 
-  if (UCmpEq(masked_shift, 0)) {
-    WriteZExt(dst, val1);
-    return memory;
+  auto wide = UOr(UShl(ZExt(val2), ZExt(op_size)), ZExt(val1));
+  auto res = Trunc(UShr(wide, ZExt(safe_shift)));
+  auto new_cf = AsFlag(
+      UCmpEq(UAnd(UShr(val1, USub(safe_shift, Literal<S1>(1))), Literal<S1>(1)),
+             Literal<S1>(1)));
+  auto new_of = AsFlag(BXor(SignFlag(val1), SignFlag(res)));
 
-  } else if (UCmpLt(op_size, masked_shift)) {
-    ClearArithFlags();
-
-    // `dst` is undefined; leave as-is, except w.r.t. zero-
-    // extension.
-    //
-    // TODO(pag): Update `dst` anyway because it may be readable but not
-    //            writable?
-    WriteZExt(dst, val1);
-    return memory;
-  }
-
-  auto left = UShl(val2, USub(op_size, masked_shift));
-  auto right = UShr(val1, masked_shift);
-  auto res = UOr(left, right);
-
-  WriteZExt(dst, res);
-
-  Write(FLAG_CF, SHRDCarryFlag(val1, masked_shift));
-  Write(FLAG_PF, ParityFlag(res));
-  Write(FLAG_AF, BUndefined());
-  Write(FLAG_ZF, ZeroFlag(res));
-  Write(FLAG_SF, SignFlag(res));
-  if (UCmpEq(masked_shift, Literal<S1>(1))) {
-    Write(FLAG_OF, BXor(SignFlag(val1), FLAG_SF));
-  } else {
-    Write(FLAG_OF, BUndefined());
-  }
+  WriteZExt(dst, Select(valid, res, val1));
+  Write(FLAG_CF, Select(is_zero, Read(FLAG_CF),
+                        Select(out_of_range, BUndefined(), new_cf)));
+  Write(FLAG_PF,
+        Select(is_zero, Read(FLAG_PF),
+               Select(out_of_range, BUndefined(), AsFlag(ParityFlag(res)))));
+  Write(FLAG_AF, Select(is_zero, Read(FLAG_AF), BUndefined()));
+  Write(FLAG_ZF,
+        Select(is_zero, Read(FLAG_ZF),
+               Select(out_of_range, BUndefined(), AsFlag(ZeroFlag(res)))));
+  Write(FLAG_SF,
+        Select(is_zero, Read(FLAG_SF),
+               Select(out_of_range, BUndefined(), AsFlag(SignFlag(res)))));
+  Write(FLAG_OF, Select(is_zero, Read(FLAG_OF),
+                        Select(out_of_range, BUndefined(),
+                               Select(is_one, new_of, BUndefined()))));
   return memory;
 }
 
@@ -300,56 +285,44 @@ DEF_ISEL_RnW_Rn_Rn_Rn(SHRD_GPRv_GPRv_CL, SHRD);
 
 namespace {
 
-template <typename T>
-ALWAYS_INLINE static uint8_t SHLDCarryFlag(T val, T count) {
-  return UCmpEq(UAnd(UShr(val, USub(BitSizeOf(count), count)), 1), 1);
-}
-
 template <typename D, typename S1, typename S2, typename S3>
 DEF_SEM(SHLD, D dst, S1 src1, S2 src2, S3 src3) {
   auto val1 = Read(src1);
   auto val2 = Read(src2);
   auto shift = Read(src3);
-
-  auto long_mask = Literal<S1>(0x3F);
-  auto short_mask = Literal<S1>(0x1F);
   auto op_size = BitSizeOf(src1);
-  auto shift_mask = Select(UCmpEq(op_size, 64), long_mask, short_mask);
+  auto shift_mask =
+      Select(UCmpEq(op_size, 64), Literal<S1>(0x3F), Literal<S1>(0x1F));
   auto masked_shift = UAnd(shift, shift_mask);
+  auto is_zero = UCmpEq(masked_shift, 0);
+  auto is_one = UCmpEq(masked_shift, Literal<S1>(1));
+  auto out_of_range = UCmpLt(op_size, masked_shift);
+  auto valid = BAnd(BNot(is_zero), BNot(out_of_range));
+  auto safe_shift = Select(is_zero, Literal<S1>(1), masked_shift);
 
-  if (UCmpEq(masked_shift, 0)) {
-    WriteZExt(dst, val1);
-    return memory;
+  auto wide = UOr(UShl(ZExt(val1), ZExt(op_size)), ZExt(val2));
+  auto res = Trunc(UShr(UShl(wide, ZExt(safe_shift)), ZExt(op_size)));
+  auto cf_shift = USub(op_size, Select(out_of_range, op_size, safe_shift));
+  auto new_cf = AsFlag(
+      UCmpEq(UAnd(UShr(val1, cf_shift), Literal<S1>(1)), Literal<S1>(1)));
+  auto new_of = AsFlag(BXor(SignFlag(val1), SignFlag(res)));
 
-  } else if (UCmpLt(op_size, masked_shift)) {
-    ClearArithFlags();
-
-    // `dst` is undefined; leave as-is, except w.r.t
-    // zero-extension.
-    //
-    // TODO(pag): Update `dst` anyway because it may be readable but not
-    //            writable?
-    WriteZExt(dst, val1);
-
-    return memory;
-  }
-
-  auto left = UShl(val1, masked_shift);
-  auto right = UShr(val2, USub(op_size, masked_shift));
-  auto res = UOr(left, right);
-
-  WriteZExt(dst, res);
-
-  Write(FLAG_CF, SHLDCarryFlag(val1, masked_shift));
-  Write(FLAG_PF, ParityFlag(res));
-  Write(FLAG_AF, BUndefined());
-  Write(FLAG_ZF, ZeroFlag(res));
-  Write(FLAG_SF, SignFlag(res));
-  if (UCmpEq(masked_shift, Literal<S1>(1))) {
-    Write(FLAG_OF, BXor(SignFlag(val1), FLAG_SF));
-  } else {
-    Write(FLAG_OF, BUndefined());
-  }
+  WriteZExt(dst, Select(valid, res, val1));
+  Write(FLAG_CF, Select(is_zero, Read(FLAG_CF),
+                        Select(out_of_range, BUndefined(), new_cf)));
+  Write(FLAG_PF,
+        Select(is_zero, Read(FLAG_PF),
+               Select(out_of_range, BUndefined(), AsFlag(ParityFlag(res)))));
+  Write(FLAG_AF, Select(is_zero, Read(FLAG_AF), BUndefined()));
+  Write(FLAG_ZF,
+        Select(is_zero, Read(FLAG_ZF),
+               Select(out_of_range, BUndefined(), AsFlag(ZeroFlag(res)))));
+  Write(FLAG_SF,
+        Select(is_zero, Read(FLAG_SF),
+               Select(out_of_range, BUndefined(), AsFlag(SignFlag(res)))));
+  Write(FLAG_OF, Select(is_zero, Read(FLAG_OF),
+                        Select(out_of_range, BUndefined(),
+                               Select(is_one, new_of, BUndefined()))));
   return memory;
 }
 
@@ -364,32 +337,31 @@ namespace {
 
 template <typename D>
 DEF_SEM(PSLLDQ, D dst, V128 src1, I8 src2) {
-  uint8v16_t src1_vec = UReadV8(src1);
-  uint8v16_t dst_vec = {};
-  size_t shift_amount = std::min<size_t>(ZExtTo<size_t>(Read(src2)), 16);
-  _Pragma("unroll") for (size_t i = 0; i < 16; ++i) {
-    if (i < (16 - shift_amount)) {
-      dst_vec = UInsertV8(dst_vec, i + shift_amount, UExtractV8(src1_vec, i));
-    }
-  }
-  UWriteV8(dst, dst_vec);
+  auto src_vec = UReadV128(src1);
+  auto dst_vec = UClearV128(UReadV128(dst));
+  auto shift = Read(src2);
+  auto in_range = UCmpLt(shift, 16_u8);
+  auto safe_shift = Select(in_range, UMul(shift, 8_u8), 0_u8);
+  auto shifted = UShl(UExtractV128(src_vec, 0), UInt128(safe_shift));
+  dst_vec.elems[0] = Select(in_range, shifted, 0_u128);
+  UWriteV128(dst, dst_vec);
   return memory;
 }
 
 #if HAS_FEATURE_AVX
 template <typename D>
 DEF_SEM(VPSLLDQ, D dst, V256 src1, I8 src2) {
-  uint8v32_t src1_vec = UReadV8(src1);
-  uint8v32_t dst_vec = {};
-  size_t shift_amount = std::min<size_t>(ZExtTo<size_t>(Read(src2)), 16);
-
-  _Pragma("unroll") for (size_t i = 0, j = 16; i < 16; ++i, ++j) {
-    if (i < (16 - shift_amount)) {
-      dst_vec = UInsertV8(dst_vec, i + shift_amount, UExtractV8(src1_vec, i));
-      dst_vec = UInsertV8(dst_vec, j + shift_amount, UExtractV8(src1_vec, j));
-    }
-  }
-  UWriteV8(dst, dst_vec);
+  auto src_vec = UReadV128(src1);
+  auto dst_vec = UClearV128(UReadV128(dst));
+  auto shift = Read(src2);
+  auto in_range = UCmpLt(shift, 16_u8);
+  auto safe_shift = Select(in_range, UMul(shift, 8_u8), 0_u8);
+  auto shift128 = UInt128(safe_shift);
+  dst_vec.elems[0] =
+      Select(in_range, UShl(UExtractV128(src_vec, 0), shift128), 0_u128);
+  dst_vec.elems[1] =
+      Select(in_range, UShl(UExtractV128(src_vec, 1), shift128), 0_u128);
+  UWriteV128(dst, dst_vec);
   return memory;
 }
 #endif  // HAS_FEATURE_AVX
