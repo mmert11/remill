@@ -1,1 +1,0 @@
-cmake -G Ninja -B build   -DLLVM_DIR=/usr/local/lib/cmake/llvm   -DCMAKE_PREFIX_PATH:PATH=$(pwd)/dependencies/install   -DCMAKE_BUILD_TYPE=Release
