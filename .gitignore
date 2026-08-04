@@ -108,3 +108,4 @@ docs/doxygen/
 
 # Nix
 result
+_build/
