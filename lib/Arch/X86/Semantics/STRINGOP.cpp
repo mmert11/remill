@@ -183,10 +183,31 @@ MAKE_REP(LODSW)
 MAKE_REP(LODSD)
 IF_64BIT(MAKE_REP(LODSQ))
 
-MAKE_REP(MOVSB)
-MAKE_REP(MOVSW)
-MAKE_REP(MOVSD)
-IF_64BIT(MAKE_REP(MOVSQ))
+#define MAKE_REP_MOVS(name, type) \
+  namespace { \
+  DEF_SEM(DoREP_##name) { \
+    const addr_t count = Read(REG_XCX); \
+    const addr_t src_addr = Read(REG_XSI); \
+    const addr_t dst_addr = Read(REG_XDI); \
+    const bool df = UCmpNeq(FLAG_DF, Literal<uint8_t>(0)); \
+    const addr_t eff_dst = IF_32BIT_ELSE(UAdd(dst_addr, REG_ES_BASE), dst_addr); \
+    const addr_t eff_src = IF_32BIT_ELSE(UAdd(src_addr, REG_DS_BASE), src_addr); \
+    memory = __remill_memory_copy(memory, eff_dst, eff_src, count, \
+                                  static_cast<uint8_t>(sizeof(type)), df); \
+    const addr_t total_bytes = UMul(count, Literal<addr_t>(sizeof(type))); \
+    Write(REG_XDI, Select(df, USub(dst_addr, total_bytes), UAdd(dst_addr, total_bytes))); \
+    Write(REG_XSI, Select(df, USub(src_addr, total_bytes), UAdd(src_addr, total_bytes))); \
+    Write(REG_XCX, Literal<addr_t>(0)); \
+    return memory; \
+  } \
+  } \
+  DEF_ISEL(REP_##name) = DoREP_##name;
+
+MAKE_REP_MOVS(MOVSB, uint8_t)
+MAKE_REP_MOVS(MOVSW, uint16_t)
+MAKE_REP_MOVS(MOVSD, uint32_t)
+IF_64BIT(MAKE_REP_MOVS(MOVSQ, uint64_t))
+#undef MAKE_REP_MOVS
 
 MAKE_REP(STOSB)
 MAKE_REP(STOSW)

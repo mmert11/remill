@@ -185,6 +185,11 @@ __remill_compare_exchange_memory_128(Memory *, addr_t addr, uint128_t &expected,
                                      uint128_t &desired);
 #endif
 
+[[gnu::used]] extern Memory *__remill_memory_copy(Memory *, addr_t dst,
+                                                   addr_t src, addr_t count,
+                                                   uint8_t elem_size,
+                                                   bool backwards);
+
 [[gnu::used]] extern Memory *__remill_fetch_and_add_8(Memory *, addr_t addr,
                                                       uint8_t &value);
 

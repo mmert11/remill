@@ -81,6 +81,7 @@ extern "C" [[gnu::used]] void __remill_intrinsics(void) {
   USED(__remill_compare_exchange_memory_16);
   USED(__remill_compare_exchange_memory_32);
   USED(__remill_compare_exchange_memory_64);
+  USED(__remill_memory_copy);
 
   USED(__remill_fetch_and_add_8);
   USED(__remill_fetch_and_add_16);
